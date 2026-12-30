@@ -387,7 +387,17 @@ class MiruApp : Application(), SingletonImageLoader.Factory {
             baseDir = filesDir,
             coverStore = coverStore,
             pdfRenderer = pdfPageRenderer,
-            directImport = DirectBookImport(this, libraryRepository, { localSafSource }, localSafRegistry, coverStore),
+            directImport = DirectBookImport(
+                context = this,
+                library = libraryRepository,
+                source = { localSafSource },
+                registry = localSafRegistry,
+                coverStore = coverStore,
+                rows = { oldBook, oldFile, meta, url, count, at ->
+                    PluginBookDataProvider.buildLocalSafBookRow(oldBook, meta, url, count, at) to
+                        PluginBookDataProvider.directBookFileRow(meta, meta.documentUri, oldFile, at)
+                },
+            ),
         )
     }
     // OPDS catalogs: rows in the library DB, credentials in noBackupFilesDir,

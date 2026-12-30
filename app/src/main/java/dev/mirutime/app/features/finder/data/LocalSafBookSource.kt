@@ -312,16 +312,24 @@ class LocalSafBookSource(
     }
 
     // content://<authority>/<book id>/<chapter>/<image>; chapter 0 is the cover.
-    private fun imageUrl(plan: DirectPlan, chapterIndex: Int, imageIndex: Int): String =
-        "content://$imageAuthority/${plan.bookUrl.substringAfter("://")}/$chapterIndex/$imageIndex" +
+    private fun imageUrl(
+        plan: DirectPlan,
+        chapterIndex: Int,
+        imageIndex: Int,
+        extension: String? = null,
+    ): String {
+        // Page URLs carry "00000.png": the page cache takes the file type from the name.
+        val name = extension?.let { "${imageIndex.toString().padStart(5, '0')}.$it" } ?: "$imageIndex"
+        return "content://$imageAuthority/${plan.bookUrl.substringAfter("://")}/$chapterIndex/$name" +
             "?v=${plan.cacheHash}"
+    }
 
     /** Bytes behind an image URL, from RAM or read again from the original book. */
     suspend fun imageBytes(url: String): ByteArray? = withContext(Dispatchers.IO) {
         val parts = url.substringBefore('?').removePrefix("content://$imageAuthority/").split('/')
         if (parts.size != 3) return@withContext null
         val chapterIndex = parts[1].toIntOrNull() ?: return@withContext null
-        val imageIndex = parts[2].toIntOrNull() ?: return@withContext null
+        val imageIndex = parts[2].substringBefore('.').toIntOrNull() ?: return@withContext null
         val plan = plan("$LOCAL_CATALOG_SCHEME://${parts[0]}")
         val key = imageUrl(plan, chapterIndex, imageIndex)
         cache.images.get(key)?.let { return@withContext it }
@@ -694,14 +702,20 @@ class LocalSafBookSource(
     ): String {
         val archiveUri = source.archiveUri
             ?: throw LocalSafException(SafFailure.Damaged, "CBZ archive is missing")
-        val count = runCatching {
-            CbzFileReader(cache.source(archiveUri)).use { it.imageNames.size }
+        val names = runCatching {
+            CbzFileReader(cache.source(archiveUri)).use(::pageNames)
         }.getOrElse { e ->
             if (e is LocalSafException) throw e
             throw LocalSafException(SafFailure.Damaged, e.message ?: "Cannot read the CBZ")
         }
-        if (count == 0) throw LocalSafException(SafFailure.Damaged, "CBZ has no pages")
-        return imagePagesHtml(List(count) { imageUrl(plan, chapterIndex, it) })
+        if (names.isEmpty()) throw LocalSafException(SafFailure.Damaged, "CBZ has no pages")
+        return imagePagesHtml(
+            names.mapIndexed { index, name ->
+                val extension = name.substringAfterLast('.', "").lowercase()
+                    .takeIf { it in PageImageExtensions } ?: "jpg"
+                imageUrl(plan, chapterIndex, index, extension)
+            },
+        )
     }
 
     private fun imagePagesHtml(pages: List<String>): String {

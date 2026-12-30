@@ -3,15 +3,17 @@ package dev.mirutime.app.features.library.data
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
-import dev.mirutime.app.features.book.data.PluginBookDataProvider
+import dev.mirutime.app.features.finder.data.LocalSafBook
 import dev.mirutime.app.features.finder.data.LocalSafBookSource
 import dev.mirutime.app.features.finder.data.LocalSafRegistry
 import dev.mirutime.app.features.finder.data.localCatalogUrl
 import dev.mirutime.app.features.finder.data.openBookSource
 import dev.mirutime.core.local.EpubFileReader
 import dev.mirutime.core.log.MiruLog
+import dev.mirutime.data.library.BookEntity
 import dev.mirutime.data.library.ChapterSeed
 import dev.mirutime.data.library.LibraryRepository
+import dev.mirutime.data.library.LocalBookFileEntity
 import java.security.MessageDigest
 import kotlin.coroutines.cancellation.CancellationException
 
@@ -22,6 +24,15 @@ class DirectBookImport(
     private val source: () -> LocalSafBookSource,
     private val registry: LocalSafRegistry,
     private val coverStore: BookCoverStore?,
+    // Supplied by the app: the library feature must not depend on the book feature.
+    private val rows: (
+        oldBook: BookEntity?,
+        oldFile: LocalBookFileEntity?,
+        meta: LocalSafBook,
+        bookUrl: String,
+        chapterCount: Int,
+        at: Long,
+    ) -> Pair<BookEntity, LocalBookFileEntity>,
     private val now: () -> Long = System::currentTimeMillis,
 ) {
     /** Null when the provider gives no lasting access: the caller then copies. */
@@ -65,12 +76,8 @@ class DirectBookImport(
         val seeds = source().chapters(url).map { ChapterSeed(it.index, it.url, it.title) }
         val oldFile = library.localBookFileByUri(meta.documentUri)
         val oldBook = oldFile?.let { library.book(it.bookId) }
-        val id = library.ensureDirectBook(
-            PluginBookDataProvider.buildLocalSafBookRow(oldBook, meta, url, seeds.size, at),
-            PluginBookDataProvider.directBookFileRow(meta, meta.documentUri, oldFile, at),
-            seeds,
-            at,
-        )
+        val (bookRow, fileRow) = rows(oldBook, oldFile, meta, url, seeds.size, at)
+        val id = library.ensureDirectBook(bookRow, fileRow, seeds, at)
         if (addToLibrary && oldBook?.inLibrary != true) library.addToLibrary(id, at)
         runCatching { source().coverBytes(url)?.let { coverStore?.storeLocalCover(id, null, it) } }
         return LocalImportResult.Success(id, url, meta.title, duplicate = oldBook?.inLibrary == true)
