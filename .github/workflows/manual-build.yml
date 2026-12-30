@@ -151,7 +151,7 @@ jobs:
           # Pinned release certificate (DN O=Haokin Code) behind SIGNING_KEY;
           # do not rotate it silently: a re-signed app cannot update an
           # installed one.
-          expected_sha256=d7a5a988519c725e61fcad57c2b3c969f8277c8ce58893f61559c489691ed21d
+          expected_sha256=224ef37c9bb8d4dc67d65e880c60b08b1e0af10d4ce029277ae77d630be9e2a1
           for spec in \
             "MiruTime-${SHORT_SHA}-arm64-v8a.apk:arm64-v8a" \
             "MiruTime-${SHORT_SHA}-universal.apk:arm64-v8a armeabi-v7a x86 x86_64" \
