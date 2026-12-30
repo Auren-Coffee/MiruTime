@@ -14,8 +14,8 @@ import dev.mirutime.core.local.EpubFileReader
 import dev.mirutime.core.local.Fb2FileReader
 import dev.mirutime.core.local.parseComicInfo
 import java.io.File
-import java.io.FileOutputStream
-import java.util.UUID
+import kotlin.coroutines.cancellation.CancellationException
+import dev.mirutime.core.local.RandomAccessSource
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -64,7 +64,7 @@ internal fun coverImageExtension(bytes: ByteArray): String? {
     }
 }
 
-internal fun readEpubMetadata(file: File): ParsedCatalogMetadata =
+internal fun readEpubMetadata(file: RandomAccessSource): ParsedCatalogMetadata =
     EpubFileReader(file).use { reader ->
         ParsedCatalogMetadata(
             metadata = LocalCatalogMetadata(
@@ -77,7 +77,7 @@ internal fun readEpubMetadata(file: File): ParsedCatalogMetadata =
         )
     }
 
-internal fun readFb2Metadata(file: File): ParsedCatalogMetadata {
+internal fun readFb2Metadata(file: RandomAccessSource): ParsedCatalogMetadata {
     val book = Fb2FileReader(file).book
     return ParsedCatalogMetadata(
         metadata = LocalCatalogMetadata(
@@ -90,7 +90,7 @@ internal fun readFb2Metadata(file: File): ParsedCatalogMetadata {
     )
 }
 
-internal fun readCbzMetadata(file: File): ParsedCatalogMetadata =
+internal fun readCbzMetadata(file: RandomAccessSource): ParsedCatalogMetadata =
     CbzFileReader(file).use { reader ->
         ParsedCatalogMetadata(
             metadata = LocalCatalogMetadata(
@@ -151,7 +151,8 @@ class LocalCatalogMetadataCache(
     maxConcurrent: Int = 4,
     private val maxBytes: Long = MAX_METADATA_BYTES,
 ) : LocalCatalogMetadataProvider {
-    private val resolver = context.applicationContext.contentResolver
+    private val appContext = context.applicationContext
+    private val resolver = appContext.contentResolver
     override val root: File = File(cacheDir, CACHE_DIR)
     private val semaphore = Semaphore(maxConcurrent)
 
@@ -214,47 +215,33 @@ class LocalCatalogMetadataCache(
             entry.isFolder && entry.primaryChildUri?.endsWith(".cbz", ignoreCase = true) == true ->
                 resolveCbzSet(entry)
             entry.isFolder -> resolveImageFolder(entry)
-            entry.format == "EPUB" -> withCopiedFile(entry.uri) { file ->
-                runCatching { readEpubMetadata(file) }.getOrElse { ParsedCatalogMetadata() }
+            entry.format == "EPUB" -> withBook(entry.uri) { book ->
+                runCatching { readEpubMetadata(book) }.getOrElse { ParsedCatalogMetadata() }
             }
-            entry.format == "FB2" -> withCopiedFile(entry.uri) { file ->
-                runCatching { readFb2Metadata(file) }.getOrElse { ParsedCatalogMetadata() }
+            entry.format == "FB2" -> withBook(entry.uri) { book ->
+                runCatching { readFb2Metadata(book) }.getOrElse { ParsedCatalogMetadata() }
             }
-            entry.format == "CBZ" -> withCopiedFile(entry.uri) { file ->
-                runCatching { readCbzMetadata(file) }.getOrElse { ParsedCatalogMetadata() }
+            entry.format == "CBZ" -> withBook(entry.uri) { book ->
+                runCatching { readCbzMetadata(book) }.getOrElse { ParsedCatalogMetadata() }
             }
             else -> null
         } ?: return null
         return persist(entry, parsed)
     }
 
-    private suspend fun withCopiedFile(
+    // Parses the document where it is; no temporary copy.
+    private suspend fun withBook(
         documentUri: String,
-        read: (File) -> ParsedCatalogMetadata,
+        read: (RandomAccessSource) -> ParsedCatalogMetadata,
     ): ParsedCatalogMetadata? = withContext(Dispatchers.IO) {
-        root.mkdirs()
-        val temp = File(root, "tmp-${UUID.randomUUID()}.bin")
         try {
-            val stream = resolver.openInputStream(Uri.parse(documentUri))
-                ?: return@withContext null
-            stream.use { input ->
-                FileOutputStream(temp).use { out ->
-                    var total = 0L
-                    val buffer = ByteArray(64 * 1024)
-                    while (true) {
-                        val readBytes = input.read(buffer)
-                        if (readBytes < 0) break
-                        total += readBytes
-                        if (total > maxBytes) return@withContext null
-                        out.write(buffer, 0, readBytes)
-                    }
-                }
+            openBookSource(appContext, documentUri).use { book ->
+                if (book.size > maxBytes) null else read(book)
             }
-            read(temp)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             null
-        } finally {
-            temp.delete()
         }
     }
 
@@ -268,8 +255,8 @@ class LocalCatalogMetadataCache(
         if (rootHasMetadata) return root
 
         val first = entry.primaryChildUri ?: return root.takeIf { it.coverBytes != null }
-        val parsed = withCopiedFile(first) { file ->
-            runCatching { readCbzMetadata(file) }.getOrElse { ParsedCatalogMetadata() }
+        val parsed = withBook(first) { book ->
+            runCatching { readCbzMetadata(book) }.getOrElse { ParsedCatalogMetadata() }
         } ?: return root.takeIf { it.coverBytes != null }
         // The book-root cover still wins over the chapter archive's own cover,
         // while missing author/description keep coming from the first chapter.

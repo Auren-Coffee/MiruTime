@@ -54,6 +54,7 @@ import dev.mirutime.app.features.finder.data.LocalCatalogMetadataCache
 import dev.mirutime.app.features.finder.data.PluginFinderDataProvider
 import dev.mirutime.app.features.finder.data.LocalSafBookSource
 import dev.mirutime.app.features.finder.data.LocalSafCache
+import dev.mirutime.app.features.finder.data.openBookSource
 import dev.mirutime.app.features.finder.data.LocalSafRegistry
 import dev.mirutime.app.features.finder.data.LocalSourceFolders
 import dev.mirutime.app.features.finder.data.opdsPageToCatalogBooks
@@ -61,6 +62,7 @@ import dev.mirutime.app.features.library.data.BookCoverStore
 import dev.mirutime.app.features.library.data.LibraryBookRefreshPort
 import dev.mirutime.app.features.library.data.LibraryUpdateScheduler
 import dev.mirutime.app.features.library.data.LocalBookImporter
+import dev.mirutime.app.features.library.data.DirectBookImport
 import dev.mirutime.app.features.library.data.LocalBookProvider
 import dev.mirutime.app.features.migration.data.AppSettingsMigrationSettings
 import dev.mirutime.app.features.migration.data.BookMigrationTargets
@@ -361,13 +363,14 @@ class MiruApp : Application(), SingletonImageLoader.Factory {
     val localCatalogMetadata: LocalCatalogMetadataCache by lazy {
         LocalCatalogMetadataCache(this, cacheDir)
     }
-    // Direct SAF reading: archives/pages live in cacheDir and are evictable;
-    // the user's document is never copied into filesDir/local_books.
+    // Direct SAF reading: the user's document is read in place; derived data
+    // stays in RAM.
     val localSafSource: LocalSafBookSource by lazy {
         val resolver = AndroidSafResolver(this)
         LocalSafBookSource(
             resolver = resolver,
-            cache = LocalSafCache(File(cacheDir, "local_saf"), resolver::openInput),
+            cache = LocalSafCache { openBookSource(this, it) },
+            imageAuthority = "$packageName.membook",
             registry = localSafRegistry,
             metadataCache = localCatalogMetadata,
         )
@@ -384,6 +387,7 @@ class MiruApp : Application(), SingletonImageLoader.Factory {
             baseDir = filesDir,
             coverStore = coverStore,
             pdfRenderer = pdfPageRenderer,
+            directImport = DirectBookImport(this, libraryRepository, { localSafSource }, localSafRegistry, coverStore),
         )
     }
     // OPDS catalogs: rows in the library DB, credentials in noBackupFilesDir,
@@ -769,8 +773,12 @@ class MiruApp : Application(), SingletonImageLoader.Factory {
                 libraryRepository.book(bookUrl)?.bookId?.let { coverStore.localCoverBytes(it) }
             },
             localImageLoader = { bookUrl, url ->
-                libraryRepository.book(bookUrl)?.bookId?.let { bookId ->
-                    downloadFiles.readChapterImageForBook(bookId, url)
+                if (url.startsWith("content://$packageName.membook/")) {
+                    localSafSource.imageBytes(url)
+                } else {
+                    libraryRepository.book(bookUrl)?.bookId?.let { bookId ->
+                        downloadFiles.readChapterImageForBook(bookId, url)
+                    }
                 }
             },
             fetchImage = { sourceId, url ->

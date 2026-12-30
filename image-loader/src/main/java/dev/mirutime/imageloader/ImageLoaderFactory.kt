@@ -20,7 +20,6 @@ import coil3.request.allowRgb565
 import coil3.request.crossfade
 import coil3.util.DebugLogger
 import kotlinx.coroutines.Dispatchers
-import okio.Path.Companion.toPath
 
 // The app's single Coil instance, with the cache bounds in one place. Every
 // image goes through [fetch] (the plugin image lane), so the WebView cookies
@@ -56,12 +55,8 @@ fun buildImageLoader(
                 ),
             )
         }
-        .diskCache(
-            DiskCache.Builder()
-                .directory(ImageCacheConfig.cacheDir(context.filesDir).absolutePath.toPath())
-                .maxSizeBytes(ImageCacheConfig.DISK_CACHE_BYTES)
-                .build(),
-        )
+        // Images are cached in RAM only.
+        .diskCache(null as DiskCache?)
         .memoryCache(
             MemoryCache.Builder()
                 .maxSizePercent(context, ImageCacheConfig.MEMORY_CACHE_PERCENT)

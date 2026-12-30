@@ -441,6 +441,8 @@ class LocalBookImporter(
     // One renderer for the whole app: the reader uses the same bound service,
     // so an import never starts a second isolated process.
     private val pdfRenderer: PdfPageRenderer,
+    // Adds a picked document without copying it; null means it cannot.
+    private val directImport: DirectBookImport? = null,
 ) : LocalImportPort {
     private val resolver = context.applicationContext.contentResolver
 
@@ -466,6 +468,14 @@ class LocalBookImporter(
         val mime = runCatching { resolver.getType(uri) }.getOrNull()
         val format = LocalImportFormat.forFile(displayName, mime)
             ?: return LocalImportResult.Failure("Unsupported file: $displayName")
+
+        // Downloads (origin != null) are temp files and still need a copy, as
+        // does PDF, whose renderer reads the stored file.
+        if (origin == null && uri.scheme == "content" && format != LocalImportFormat.PDF &&
+            !displayName.endsWith(".fb2.zip", ignoreCase = true)
+        ) {
+            directImport?.add(uri, format, addToLibrary)?.let { return it }
+        }
 
         var job = ImportJobEntity(
             kind = format.installId,

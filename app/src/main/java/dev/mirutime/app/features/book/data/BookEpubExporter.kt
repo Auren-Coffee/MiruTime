@@ -218,6 +218,7 @@ class BookEpubExporter(
                     try {
                         when {
                             src.startsWith("file:") -> readFileUrlBytes(src)
+                            src.startsWith("content:") -> localImageLoader(bookUrl, src)
                             src.startsWith("http://") || src.startsWith("https://") -> {
                                 val local = localImageLoader(bookUrl, src)
                                     ?.takeIf { it.size <= MAX_EXPORT_IMAGE_BYTES && CoverBytes.isValidImage(it) }
@@ -456,7 +457,7 @@ internal fun resolveImageSources(html: String, chapterUrl: String): String {
         val resolved = when {
             raw.isBlank() -> raw
             raw.startsWith("http://") || raw.startsWith("https://") ||
-                raw.startsWith("data:") || raw.startsWith("file:") ||
+                raw.startsWith("data:") || raw.startsWith("file:") || raw.startsWith("content:") ||
                 raw.startsWith("content:") -> raw
             raw.startsWith("//") -> "https:$raw"
             else -> runCatching { URI(chapterUrl).resolve(raw).toString() }.getOrDefault(raw)

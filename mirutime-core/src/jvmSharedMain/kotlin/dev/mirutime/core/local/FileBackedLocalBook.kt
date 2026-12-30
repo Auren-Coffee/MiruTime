@@ -5,8 +5,6 @@ import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.io.File
 import java.io.InputStream
-import java.util.zip.ZipEntry
-import java.util.zip.ZipFile
 
 // ── File-backed local book readers ─────────────────────────────────────────
 // Production parsing uses ZipFile random access, so a 7k-chapter EPUB or a
@@ -20,26 +18,21 @@ internal const val MAX_FB2_FILE_BYTES = 64L * 1024 * 1024
 private const val MAX_ZIP_COMPRESSION_RATIO = 1000L
 private const val MAX_COMIC_INFO_BYTES = 4L * 1024 * 1024
 
-internal class ZipArchive(file: File) : Closeable {
-    private val zip = ZipFile(file)
+internal class ZipArchive(source: RandomAccessSource) : Closeable {
+    constructor(file: File) : this(fileSource(file))
 
-    fun names(): List<String> {
-        val out = mutableListOf<String>()
-        val entries = zip.entries()
-        while (entries.hasMoreElements()) {
-            val entry = entries.nextElement()
-            if (!entry.isDirectory && entry.name.isSafeBookPath()) out += entry.name
-        }
-        return out
-    }
+    private val zip = ZipReader(source)
+
+    fun names(): List<String> =
+        zip.items.values.filter { !it.isDirectory && it.name.isSafeBookPath() }.map { it.name }
 
     fun read(name: String, cap: Long = MAX_ZIP_ENTRY_BYTES): ByteArray? {
         if (!name.isSafeBookPath()) return null
-        val entry = zip.getEntry(name) ?: return null
+        val entry = zip.items[name] ?: return null
         return readEntry(entry, cap)
     }
 
-    fun readEntry(entry: ZipEntry, cap: Long = MAX_ZIP_ENTRY_BYTES): ByteArray {
+    fun readEntry(entry: ZipItem, cap: Long = MAX_ZIP_ENTRY_BYTES): ByteArray {
         if (entry.isDirectory) return ByteArray(0)
         if (entry.size > cap) throw IllegalStateException("zip entry too large: ${entry.name}")
         val compressed = entry.compressedSize
@@ -48,7 +41,7 @@ internal class ZipArchive(file: File) : Closeable {
         ) {
             throw IllegalStateException("zip bomb ratio: ${entry.name}")
         }
-        zip.getInputStream(entry).use { input -> return readStreamLimited(input, cap) }
+        zip.open(entry).use { input -> return readStreamLimited(input, cap) }
     }
 
     override fun close() = zip.close()
@@ -74,8 +67,10 @@ private val FILE_CHAPTER_EXTENSIONS = setOf("xhtml", "xml", "html", "htm")
 
 // [checkDrm] is set by the import path only: an already-imported book must stay openable even if a
 // third-party tool encrypted a resource, so the reading paths never run the check.
-class EpubFileReader(file: File, private val checkDrm: Boolean = false) : Closeable {
-    private val archive = ZipArchive(file)
+class EpubFileReader(source: RandomAccessSource, private val checkDrm: Boolean = false) : Closeable {
+    constructor(file: File, checkDrm: Boolean = false) : this(fileSource(file), checkDrm)
+
+    private val archive = ZipArchive(source)
     private val manifestItems: Map<String, EpubManifestRef>
     private val spine: List<EpubManifestRef>
     private val tocEntries: List<EpubNavEntry>
@@ -273,8 +268,10 @@ private data class EpubManifestRef(
 
 // ── CBZ ────────────────────────────────────────────────────────────────────
 
-class CbzFileReader(file: File) : Closeable {
-    private val archive = ZipArchive(file)
+class CbzFileReader(source: RandomAccessSource) : Closeable {
+    constructor(file: File) : this(fileSource(file))
+
+    private val archive = ZipArchive(source)
     val imageNames: List<String>
     val title: String
     val description: String?
@@ -351,14 +348,18 @@ private fun mediaTypeForPath(path: String): String = when (path.substringAfterLa
 // FB2 has no useful random-access substructure, so it stays a whole-file parse
 // with an explicit 64 MB cap (text+base64 images). Larger files are rejected
 // before bytes are read.
-class Fb2FileReader(file: File) {
+class Fb2FileReader(source: RandomAccessSource) {
+    constructor(file: File) : this(fileSource(file))
+
     val book: LocalBook
 
     init {
-        if (file.length() > MAX_FB2_FILE_BYTES) {
-            throw IllegalStateException("FB2 file too large (${file.length()} bytes)")
+        book = source.use {
+            if (it.size > MAX_FB2_FILE_BYTES) {
+                throw IllegalStateException("FB2 file too large (${it.size} bytes)")
+            }
+            parseFb2(it.stream().readBytes())
         }
-        book = parseFb2(file.readBytes())
     }
 
     fun forEachChapter(consumer: (LocalChapter) -> Unit) {

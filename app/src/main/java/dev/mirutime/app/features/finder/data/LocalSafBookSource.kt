@@ -14,17 +14,17 @@ import dev.mirutime.app.features.library.data.interleaveChapterText
 import dev.mirutime.app.features.local.data.naturalCompare
 import dev.mirutime.app.features.local.data.naturalSortKey
 import dev.mirutime.core.local.CbzFileReader
+import dev.mirutime.core.local.LocalChapter
+import dev.mirutime.core.local.MemoryCache
+import dev.mirutime.core.local.RandomAccessSource
 import dev.mirutime.core.local.EpubFileReader
 import dev.mirutime.core.local.Fb2FileReader
 import dev.mirutime.core.local.TxtFileReader
 import dev.mirutime.core.log.MiruLog
 import java.io.File
-import java.io.FileOutputStream
 import java.io.InputStream
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -161,155 +161,24 @@ class AndroidSafResolver(context: Context) : SafResolver {
     }
 }
 
-private const val MAX_ARCHIVE_BYTES = 256L * 1024 * 1024
-private const val MAX_PAGE_BYTES = 32L * 1024 * 1024
-private const val MAX_SAF_CACHE_BYTES = 512L * 1024 * 1024
-private const val MAX_CHAPTER_HTML_CACHE = 24
+
+private const val MAX_MEMORY_BYTES = 64L * 1024 * 1024
 
 /**
- * Evictable cache for direct SAF access. Archives are copied once for
- * random-access ZIP parsers; pages/images are materialized only when a chapter
- * is opened. Nothing here writes to filesDir/local_books.
+ * RAM-only data for direct SAF reading. Books are read where they are; chapter
+ * HTML and images are re-derived from them after eviction. Nothing is written.
  */
 class LocalSafCache(
-    val root: File,
-    private val open: suspend (String) -> InputStream?,
-    private val maxArchiveBytes: Long = MAX_ARCHIVE_BYTES,
-    private val maxCacheBytes: Long = MAX_SAF_CACHE_BYTES,
+    private val open: suspend (String) -> RandomAccessSource,
 ) {
-    private val locks = ConcurrentHashMap<String, Mutex>()
-    @Volatile
-    private var lastCleanup = 0L
+    internal val images = MemoryCache<ByteArray>(MAX_MEMORY_BYTES, { it.size.toLong() })
+    internal val html = MemoryCache<String>(MAX_MEMORY_BYTES / 4, { it.length * 2L })
 
-    suspend fun archive(
-        documentUri: String,
-        lastModified: Long?,
-        sizeBytes: Long?,
-        extension: String,
-    ): File {
-        if (sizeBytes != null && sizeBytes > maxArchiveBytes) {
-            throw LocalSafException(SafFailure.TooLarge, "File is too large to open")
-        }
-        val hash = catalogMetadataCacheKey(documentUri, lastModified, sizeBytes)
-        val dir = File(root, "books").apply { mkdirs() }
-        val target = File(dir, "$hash.${extension.lowercase()}")
-        if (target.isFile && target.length() > 0) {
-            target.setLastModified(System.currentTimeMillis())
-            return target
-        }
-        return withContext(Dispatchers.IO) {
-            val cached = locks.computeIfAbsent(hash) { Mutex() }.withLock {
-                if (target.isFile && target.length() > 0) {
-                    target.setLastModified(System.currentTimeMillis())
-                    return@withLock target
-                }
-                val temp = File(dir, "$hash.tmp")
-                try {
-                    val input = open(documentUri)
-                        ?: throw LocalSafException(SafFailure.NotFound, "Local file not found")
-                    input.use { source ->
-                        FileOutputStream(temp).use { out ->
-                            var total = 0L
-                            val buffer = ByteArray(64 * 1024)
-                            while (true) {
-                                currentCoroutineContext().ensureActive()
-                                val read = source.read(buffer)
-                                if (read < 0) break
-                                total += read
-                                if (total > maxArchiveBytes) {
-                                    throw LocalSafException(SafFailure.TooLarge, "File is too large to open")
-                                }
-                                out.write(buffer, 0, read)
-                            }
-                        }
-                    }
-                    if (!temp.renameTo(target)) {
-                        temp.copyTo(target, overwrite = true)
-                        temp.delete()
-                    }
-                    target
-                } catch (e: LocalSafException) {
-                    temp.delete()
-                    throw e
-                } catch (e: Exception) {
-                    temp.delete()
-                    throw LocalSafException(SafFailure.Damaged, e.message ?: "Cannot cache the local file")
-                }
-            }
-            maybeCleanup()
-            cached
-        }
-    }
+    suspend fun source(documentUri: String): RandomAccessSource = open(documentUri)
 
-    suspend fun writePage(
-        hash: String,
-        chapterIndex: Int,
-        pageIndex: Int,
-        extension: String,
-        bytes: ByteArray,
-    ): File = withContext(Dispatchers.IO) {
-        if (bytes.isEmpty()) throw LocalSafException(SafFailure.Damaged, "Empty page")
-        if (bytes.size > MAX_PAGE_BYTES) {
-            throw LocalSafException(SafFailure.TooLarge, "Page is too large")
-        }
-        val dir = File(root, "pages/$hash/$chapterIndex").apply { mkdirs() }
-        val file = File(dir, "${pageIndex.toString().padStart(5, '0')}.$extension")
-        if (file.isFile && file.length() == bytes.size.toLong()) {
-            file.setLastModified(System.currentTimeMillis())
-            return@withContext file
-        }
-        val temp = File(dir, "${file.name}.part")
-        temp.writeBytes(bytes)
-        if (!temp.renameTo(file)) {
-            file.delete()
-            check(temp.renameTo(file)) { "Cannot store page" }
-        }
-        maybeCleanup()
-        file
-    }
-
-    internal suspend fun writeTextImage(
-        hash: String,
-        chapterIndex: Int,
-        imageIndex: Int,
-        extension: String,
-        bytes: ByteArray,
-    ): File = writePage(hash, chapterIndex, imageIndex, extension, bytes)
-
-    internal suspend fun writeCover(hash: String, bytes: ByteArray): File? =
-        withContext(Dispatchers.IO) {
-            if (bytes.isEmpty() || bytes.size > 8 * 1024 * 1024) return@withContext null
-            val extension = coverImageExtension(bytes) ?: return@withContext null
-            runCatching {
-                val dir = File(root, "covers").apply { mkdirs() }
-                val file = File(dir, "$hash.$extension")
-                if (!file.isFile) file.writeBytes(bytes)
-                file.setLastModified(System.currentTimeMillis())
-                file
-            }.getOrNull()
-        }
-
-    internal fun cleanup(limitBytes: Long = maxCacheBytes) {
-        val files = root.walkTopDown()
-            .filter { it.isFile }
-            .sortedBy { it.lastModified() }
-            .toList()
-        var total = files.sumOf { it.length() }
-        for (file in files) {
-            if (total <= limitBytes) break
-            val length = file.length()
-            if (file.delete()) total -= length
-        }
-        root.walkTopDown().filter { it.isDirectory && it.listFiles().isNullOrEmpty() }
-            .sortedByDescending { it.path.length }
-            .forEach { it.delete() }
-    }
-
-    private fun maybeCleanup() {
-        val now = System.currentTimeMillis()
-        if (now - lastCleanup < 30_000) return
-        lastCleanup = now
-        cleanup()
+    fun clear() {
+        images.clear()
+        html.clear()
     }
 }
 
@@ -375,17 +244,14 @@ class LocalSafBookSource(
     private val cache: LocalSafCache,
     private val registry: LocalSafRegistry,
     private val metadataCache: LocalCatalogMetadataProvider? = null,
+    private val imageAuthority: String = "dev.mirutime.app.membook",
 ) {
     private val plans = ConcurrentHashMap<String, DirectPlan>()
-    // Parsed chapter HTML is derived, not persisted: re-opening the same
-    // chapter must not re-walk the archive. The key carries the file identity
-    // hash, so a changed file naturally misses.
-    private val chapterHtml = ConcurrentHashMap<String, String>()
     private val planLock = Mutex()
 
     fun invalidate(bookUrl: String) {
         plans.remove(bookUrl.substringBefore('#'))
-        chapterHtml.clear()
+        cache.clear()
     }
 
     suspend fun book(bookUrl: String): LocalSafBook {
@@ -416,7 +282,7 @@ class LocalSafBookSource(
         val source = plan.sources.getOrNull(chapterIndex - 1)
             ?: throw LocalSafException(SafFailure.Invalid, "Chapter not found")
         val cacheKey = "${plan.cacheHash}:$chapterIndex"
-        chapterHtml[cacheKey]?.let {
+        cache.html.get(cacheKey)?.let {
             return LocalSafChapterContent(title = chapter.title, html = it, cacheHit = true)
         }
         val html = when {
@@ -427,15 +293,13 @@ class LocalSafBookSource(
             source.pages.isNotEmpty() -> imagePagesHtml(source.pages)
             else -> throw LocalSafException(SafFailure.Damaged, "Chapter has no content")
         }
-        // shortcut: bounded in-memory cache; add a real LRU if readers jump
-        // between dozens of long text chapters.
-        if (chapterHtml.size >= MAX_CHAPTER_HTML_CACHE) chapterHtml.clear()
-        chapterHtml[cacheKey] = html
+        cache.html.put(cacheKey, html)
         return LocalSafChapterContent(title = chapter.title, html = html)
     }
 
     suspend fun coverBytes(bookUrl: String): ByteArray? = withContext(Dispatchers.IO) {
         val coverUrl = plan(bookUrl).coverUrl ?: return@withContext null
+        if (coverUrl.startsWith("content://$imageAuthority/")) return@withContext imageBytes(coverUrl)
         if (!coverUrl.startsWith("file:", ignoreCase = true)) return@withContext null
         val file = coverFile(coverUrl) ?: return@withContext null
         // Check the size before reading: a corrupt/huge cover must not OOM.
@@ -447,21 +311,55 @@ class LocalSafBookSource(
         }.getOrNull()
     }
 
-    // Only files inside the app's own caches may be read: a crafted cover URL
-    // must not reach arbitrary paths. The catalogue metadata cache keeps its
-    // covers in a sibling directory, so both roots are allowed.
+    // content://<authority>/<book id>/<chapter>/<image>; chapter 0 is the cover.
+    private fun imageUrl(plan: DirectPlan, chapterIndex: Int, imageIndex: Int): String =
+        "content://$imageAuthority/${plan.bookUrl.substringAfter("://")}/$chapterIndex/$imageIndex" +
+            "?v=${plan.cacheHash}"
+
+    /** Bytes behind an image URL, from RAM or read again from the original book. */
+    suspend fun imageBytes(url: String): ByteArray? = withContext(Dispatchers.IO) {
+        val parts = url.substringBefore('?').removePrefix("content://$imageAuthority/").split('/')
+        if (parts.size != 3) return@withContext null
+        val chapterIndex = parts[1].toIntOrNull() ?: return@withContext null
+        val imageIndex = parts[2].toIntOrNull() ?: return@withContext null
+        val plan = plan("$LOCAL_CATALOG_SCHEME://${parts[0]}")
+        val key = imageUrl(plan, chapterIndex, imageIndex)
+        cache.images.get(key)?.let { return@withContext it }
+        val bytes = when {
+            chapterIndex == 0 -> parsedCover(plan.document, plan.format)
+            plan.format == "CBZ" -> {
+                val source = plan.sources.getOrNull(chapterIndex - 1)
+                val archive = source?.archiveUri ?: return@withContext null
+                CbzFileReader(cache.source(archive)).use { reader ->
+                    pageNames(reader).getOrNull(imageIndex)?.let(reader::readPage)
+                }
+            }
+            else -> chapter(plan, chapterIndex, plan.format).images.getOrNull(imageIndex)?.bytes
+        }
+        bytes?.also { cache.images.put(key, it) }
+    }
+
+    private suspend fun parsedCover(document: SafDocument, format: String): ByteArray? =
+        when (format) {
+            "EPUB" -> EpubFileReader(cache.source(document.uri)).use { it.coverBytes }
+            "FB2" -> Fb2FileReader(cache.source(document.uri)).book.coverBytes
+            "CBZ" -> CbzFileReader(cache.source(document.uri)).use { it.coverBytes }
+            else -> null
+        }
+
+    private fun pageNames(reader: CbzFileReader): List<String> =
+        reader.imageNames.sortedWith(compareBy(::naturalSortKey))
+
+    // Covers written by the catalogue metadata cache are the only file URLs allowed.
     private fun coverFile(coverUrl: String): File? {
         val uri = runCatching { Uri.parse(coverUrl) }.getOrNull()
         val path = uri?.path?.takeIf { it.isNotBlank() }
             ?: coverUrl.substringAfter("file:").removePrefix("//")
         val file = File(path)
         val candidate = runCatching { file.canonicalFile }.getOrNull() ?: return null
-        val allowed = listOfNotNull(cache.root, metadataCache?.root).any { root ->
-            val rootPath = runCatching { root.canonicalFile }.getOrNull()?.path
-            rootPath != null &&
-                (candidate.path == rootPath || candidate.path.startsWith(rootPath + File.separator))
-        }
-        return if (allowed) file else null
+        val rootPath = metadataCache?.root
+            ?.let { runCatching { it.canonicalFile }.getOrNull()?.path } ?: return null
+        return file.takeIf { candidate.path.startsWith(rootPath + File.separator) }
     }
 
     private suspend fun plan(bookUrl: String): DirectPlan = withContext(Dispatchers.IO) {
@@ -474,7 +372,7 @@ class LocalSafBookSource(
         planLock.withLock {
             plans[cleanUrl]?.takeIf { it.cacheHash == hash }?.let { return@withLock it }
             // A changed file invalidates every derived chapter body.
-            chapterHtml.clear()
+            cache.clear()
             val built = if (document.isDirectory) {
                 folderPlan(cleanUrl, document, hash)
             } else {
@@ -531,13 +429,7 @@ class LocalSafBookSource(
             "CBZ" -> {
                 if (metadataCache == null) {
                     runCatching {
-                        val archive = cache.archive(
-                            document.uri,
-                            document.lastModified,
-                            document.sizeBytes,
-                            extension,
-                        )
-                        CbzFileReader(archive).use { reader ->
+                        CbzFileReader(cache.source(document.uri)).use { reader ->
                             parsedTitle = reader.title.takeIf { it != "Unknown Title" }
                             parsedDescription = reader.description
                             parsedCover = reader.coverBytes
@@ -555,15 +447,11 @@ class LocalSafBookSource(
                 )
             }
             "TXT" -> {
-                val archive = cache.archive(
-                    document.uri,
-                    document.lastModified,
-                    document.sizeBytes,
-                    extension,
-                )
                 val titles = runCatching {
                     // Titles only: the body is read again when a chapter opens.
-                    buildList { TxtFileReader(archive).forEachChapter { add(it.title) } }
+                    cache.source(document.uri).use { book ->
+                        buildList { TxtFileReader({ book.stream() }).forEachChapter { add(it.title) } }
+                    }
                 }.getOrElse { e ->
                     throw LocalSafException(
                         SafFailure.Damaged,
@@ -576,15 +464,9 @@ class LocalSafBookSource(
                 seeds(titles)
             }
             else -> {
-                val archive = cache.archive(
-                    document.uri,
-                    document.lastModified,
-                    document.sizeBytes,
-                    extension,
-                )
                 val titles = runCatching {
                     if (format == "EPUB") {
-                        EpubFileReader(archive).use { reader ->
+                        EpubFileReader(cache.source(document.uri)).use { reader ->
                             parsedTitle = reader.title.takeIf { it != "Unknown Title" }
                             parsedAuthor = reader.author
                             parsedDescription = reader.description
@@ -592,7 +474,7 @@ class LocalSafBookSource(
                             buildList { reader.forEachChapter { add(it.title) } }
                         }
                     } else {
-                        val book = Fb2FileReader(archive).book
+                        val book = Fb2FileReader(cache.source(document.uri)).book
                         parsedTitle = book.title.takeIf { it != "Unknown Title" }
                         parsedAuthor = book.author
                         parsedDescription = book.description
@@ -617,8 +499,12 @@ class LocalSafBookSource(
             archiveSize = document.sizeBytes,
             archiveModified = document.lastModified,
         )
+        val embedded = parsedCover?.takeIf { coverImageExtension(it) != null }
         val coverUrl = entry.coverUrl
-            ?: parsedCover?.let { cache.writeCover(hash, it) }?.toURI()?.toString()
+            ?: embedded?.let { "content://$imageAuthority/${bookUrl.substringAfter("://")}/0/0?v=$hash" }
+        if (entry.coverUrl == null && embedded != null && coverUrl != null) {
+            cache.images.put(coverUrl, embedded)
+        }
         return DirectPlan(
             bookUrl = bookUrl,
             document = document,
@@ -754,58 +640,44 @@ class LocalSafBookSource(
         )
     }
 
+    private suspend fun chapter(
+        plan: DirectPlan,
+        chapterIndex: Int,
+        format: String,
+    ): LocalChapter {
+        val uri = plan.document.uri
+        return runCatching {
+            var found: LocalChapter? = null
+            var current = 0
+            val take: (LocalChapter) -> Unit = { item ->
+                if (++current == chapterIndex) found = item
+            }
+            when (format) {
+                "EPUB" -> EpubFileReader(cache.source(uri)).use { it.forEachChapter(take) }
+                // Streaming: only the requested chapter is kept in memory.
+                "TXT" -> cache.source(uri).use { book ->
+                    TxtFileReader({ book.stream() }).forEachChapter(take)
+                }
+                else -> Fb2FileReader(cache.source(uri)).forEachChapter(take)
+            }
+            found
+        }.getOrElse { e ->
+            if (e is LocalSafException) throw e
+            throw LocalSafException(SafFailure.Damaged, e.message ?: "Cannot parse chapter")
+        } ?: throw LocalSafException(SafFailure.Damaged, "Chapter not found in the file")
+    }
+
     private suspend fun textHtml(
         plan: DirectPlan,
         chapterIndex: Int,
         format: String,
     ): String {
-        val document = plan.document
-        val extension = document.name.substringAfterLast('.', "").lowercase()
-        val archive = cache.archive(
-            document.uri,
-            document.lastModified,
-            document.sizeBytes,
-            extension,
-        )
-        val chapter = runCatching {
-            when (format) {
-                "EPUB" -> {
-                    var found: dev.mirutime.core.local.LocalChapter? = null
-                    var current = 0
-                    EpubFileReader(archive).use { reader ->
-                        reader.forEachChapter { item ->
-                            current++
-                            if (current == chapterIndex) found = item
-                        }
-                    }
-                    found
-                }
-                // Streaming: only the requested chapter is kept in memory.
-                "TXT" -> {
-                    var found: dev.mirutime.core.local.LocalChapter? = null
-                    var current = 0
-                    TxtFileReader(archive).forEachChapter { item ->
-                        current++
-                        if (current == chapterIndex) found = item
-                    }
-                    found
-                }
-                else -> Fb2FileReader(archive).book.chapters.getOrNull(chapterIndex - 1)
-            }
-        }.getOrElse { e ->
-            throw LocalSafException(SafFailure.Damaged, e.message ?: "Cannot parse chapter")
-        } ?: throw LocalSafException(SafFailure.Damaged, "Chapter not found in the file")
+        val chapter = chapter(plan, chapterIndex, format)
         val pages = chapter.images.mapIndexedNotNull { index, image ->
             if (image.bytes.isEmpty()) return@mapIndexedNotNull null
-            val extension = imageExtension(image.mediaType, image.bytes)
-            val file = cache.writeTextImage(
-                hash = plan.cacheHash,
-                chapterIndex = chapterIndex,
-                imageIndex = index,
-                extension = extension,
-                bytes = image.bytes,
-            )
-            InlinePage(position = image.position, url = file.toURI().toString())
+            val url = imageUrl(plan, chapterIndex, index)
+            cache.images.put(url, image.bytes)
+            InlinePage(position = image.position, url = url)
         }
         return if (pages.isEmpty()) {
             localTextToParagraphHtml(chapter.body)
@@ -814,6 +686,7 @@ class LocalSafBookSource(
         }
     }
 
+    // Lists the pages only; each one is inflated when it is first shown.
     private suspend fun cbzHtml(
         plan: DirectPlan,
         source: ChapterSource,
@@ -821,35 +694,14 @@ class LocalSafBookSource(
     ): String {
         val archiveUri = source.archiveUri
             ?: throw LocalSafException(SafFailure.Damaged, "CBZ archive is missing")
-        val archive = cache.archive(
-            archiveUri,
-            source.archiveModified,
-            source.archiveSize,
-            "cbz",
-        )
-        val files = runCatching {
-            CbzFileReader(archive).use { reader ->
-                val names = reader.imageNames.sortedWith(compareBy(::naturalSortKey))
-                if (names.isEmpty()) throw LocalSafException(SafFailure.Damaged, "CBZ has no pages")
-                names.mapIndexedNotNull { index, name ->
-                    val bytes = reader.readPage(name)
-                        ?: throw LocalSafException(SafFailure.Damaged, "Cannot read $name")
-                    val extension = name.substringAfterLast('.', "").lowercase()
-                        .takeIf { it in PageImageExtensions } ?: "jpg"
-                    cache.writePage(
-                        hash = plan.cacheHash,
-                        chapterIndex = chapterIndex,
-                        pageIndex = index,
-                        extension = extension,
-                        bytes = bytes,
-                    )
-                }
-            }
+        val count = runCatching {
+            CbzFileReader(cache.source(archiveUri)).use { it.imageNames.size }
         }.getOrElse { e ->
             if (e is LocalSafException) throw e
             throw LocalSafException(SafFailure.Damaged, e.message ?: "Cannot read the CBZ")
         }
-        return files.joinToString("") { "<p><img src=\"${htmlAttribute(it.toURI().toString())}\"/></p>" }
+        if (count == 0) throw LocalSafException(SafFailure.Damaged, "CBZ has no pages")
+        return imagePagesHtml(List(count) { imageUrl(plan, chapterIndex, it) })
     }
 
     private fun imagePagesHtml(pages: List<String>): String {

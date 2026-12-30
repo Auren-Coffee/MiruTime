@@ -4,18 +4,25 @@ import java.io.BufferedReader
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FileInputStream
+import java.io.InputStream
 import java.io.InputStreamReader
 import java.io.Reader
 
 // Streaming TXT reader: no whole-file buffer and no size cap. Memory is bounded
 // by one paragraph (256k chars) plus one chapter (64k chars); the encoding is
 // detected from the first 64 KB.
-class TxtFileReader(private val file: File) {
-    val title: String = file.nameWithoutExtension.ifEmpty { "Untitled" }
+class TxtFileReader(
+    private val open: () -> InputStream,
+    val title: String = "Untitled",
+) {
+    constructor(file: File) : this(
+        { FileInputStream(file) },
+        file.nameWithoutExtension.ifEmpty { "Untitled" },
+    )
 
     fun forEachChapter(consumer: (LocalChapter) -> Unit) {
-        val charset = detectTxtCharset(readSample(file)).charset
-        readTxtChapters({ InputStreamReader(FileInputStream(file), charset) }, consumer)
+        val charset = detectTxtCharset(readSample(open)).charset
+        readTxtChapters({ InputStreamReader(open(), charset) }, consumer)
     }
 
     fun readAll(): LocalBook {
@@ -41,8 +48,8 @@ internal const val TXT_PARAGRAPH_MAX_CHARS = 256_000
 private const val PARAGRAPH_SEPARATOR = "\n\n"
 private const val TXT_SAMPLE_BYTES = 64 * 1024
 
-private fun readSample(file: File): ByteArray {
-    FileInputStream(file).use { input ->
+private fun readSample(open: () -> InputStream): ByteArray {
+    open().use { input ->
         val buffer = ByteArray(TXT_SAMPLE_BYTES)
         var filled = 0
         while (filled < buffer.size) {

@@ -1,5 +1,6 @@
 package dev.mirutime.app.features.finder.data
 
+import dev.mirutime.core.local.fileSource
 import dev.mirutime.core.local.ComicInfoMeta
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
@@ -100,7 +101,7 @@ class LocalCatalogMetadataTest {
 
     @Test
     fun `epub metadata reads title author description cover and spine count`() {
-        val parsed = readEpubMetadata(epubFile())
+        val parsed = readEpubMetadata(fileSource(epubFile()))
 
         assertEquals("Embedded Book", parsed.metadata.title)
         assertEquals("Jane Doe", parsed.metadata.author)
@@ -127,7 +128,7 @@ class LocalCatalogMetadataTest {
             put("001.png", png)
         }
 
-        val parsed = readCbzMetadata(file)
+        val parsed = readCbzMetadata(fileSource(file))
 
         assertEquals("My Comic", parsed.metadata.title)
         assertEquals("Summary", parsed.metadata.description)

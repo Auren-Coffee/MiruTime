@@ -1,5 +1,7 @@
 package dev.mirutime.app.features.finder.data
 
+import dev.mirutime.core.local.BytesSource
+
 import java.io.File
 import java.io.InputStream
 import java.util.zip.ZipEntry
@@ -74,10 +76,9 @@ class LocalSafBookSourceTest {
         metadata: LocalCatalogMetadataProvider? = null,
     ): LocalSafBookSource = LocalSafBookSource(
         resolver = resolver,
-        cache = LocalSafCache(
-            root = temp.newFolder("cache-${System.nanoTime()}"),
-            open = { resolver.openInput(it) },
-        ),
+        cache = LocalSafCache { uri ->
+            BytesSource(resolver.openInput(uri)!!.use { it.readBytes() })
+        },
         registry = registry,
         metadataCache = metadata,
     )
@@ -469,24 +470,5 @@ class LocalSafBookSourceTest {
         val book = source.book(localCatalogUrl(uri))
 
         assertNull(source.coverBytes(book.bookUrl))
-    }
-
-    @Test
-    fun `cache eviction removes pages and archives`() = runTest {
-        val root = temp.newFolder("evict")
-        val file = temp.newFile("evict.epub").apply { writeBytes(byteArrayOf(1, 2, 3)) }
-        val cache = LocalSafCache(root = root, open = { file.inputStream() })
-        val archive = cache.archive("content://test/doc", 1, 3, "epub")
-        assertTrue(archive.isFile)
-        assertEquals(archive, cache.archive("content://test/doc", 1, 3, "epub"))
-        val changed = cache.archive("content://test/doc", 2, 3, "epub")
-        assertTrue(changed.isFile)
-        assertTrue(changed.name != archive.name)
-        val page = cache.writePage("hash", 1, 1, "png", png)
-        assertTrue(page.isFile)
-        assertNotNull(page)
-        cache.cleanup(limitBytes = 0)
-        assertTrue(!archive.exists())
-        assertTrue(!page.exists())
     }
 }

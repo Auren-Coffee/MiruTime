@@ -117,5 +117,10 @@
             android:name="androidx.work.impl.foreground.SystemForegroundService"
             android:foregroundServiceType="dataSync"
             tools:node="merge" />
+        <!-- Images of directly read books, served from RAM. -->
+        <provider
+            android:name=".features.finder.data.MemBookProvider"
+            android:authorities="${applicationId}.membook"
+            android:exported="false" />
     </application>
 </manifest>
