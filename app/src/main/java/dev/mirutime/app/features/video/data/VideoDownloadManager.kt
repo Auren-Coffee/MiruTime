@@ -183,6 +183,7 @@ class VideoDownloadManager(
     ): CacheDataSource.Factory =
         CacheDataSource.Factory()
             .setCache(if (fromDownloads) cache else playbackCache)
+            .setCacheWriteDataSinkFactory(null)
             .setUpstreamDataSourceFactory(
                 OkHttpDataSource.Factory(client).setDefaultRequestProperties(headers),
             )

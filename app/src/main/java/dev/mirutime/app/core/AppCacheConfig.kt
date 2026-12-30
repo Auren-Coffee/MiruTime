@@ -6,6 +6,8 @@ package dev.mirutime.app.core
 object AppCacheConfig {
     const val SEARCH_CACHE_TTL_MS = 15L * 60 * 1000
     const val REPO_CACHE_TTL_MS = 15L * 60 * 1000
+    // Background idle delay before clearing ephemeral viewing caches.
+    const val EPHEMERAL_CACHE_CLEAR_DELAY_MS = 15L * 60 * 1000
 
     fun isFresh(storedAt: Long, ttlMs: Long, now: Long = System.currentTimeMillis()): Boolean =
         now >= storedAt && now - storedAt < ttlMs

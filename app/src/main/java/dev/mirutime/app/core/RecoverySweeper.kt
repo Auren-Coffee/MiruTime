@@ -112,6 +112,9 @@ class RecoverySweeper(
         val cutoff = now() - staleTempMs
         // Disk caches of earlier versions; book and image caches live in RAM now.
         File(cacheDir, "local_saf").deleteRecursively()
+        File(cacheDir, "manga_pages").deleteRecursively()
+        File(cacheDir, "pdf_pages").deleteRecursively()
+        File(cacheDir, "video_playback_cache").deleteRecursively()
         File(filesDir, "image_cache").deleteRecursively()
         val files = cacheDir.listFiles() ?: return 0
         return files.count { file ->

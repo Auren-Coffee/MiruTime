@@ -11,6 +11,7 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
+import kotlinx.coroutines.launch
 import coil3.ImageLoader
 import coil3.SingletonImageLoader
 import dev.mirutime.app.core.AndroidCoverDecoder
@@ -1040,12 +1041,35 @@ class MiruApp : Application(), SingletonImageLoader.Factory {
         // one Activity stopping (reader -> library) is not "left the app".
         ProcessLifecycleOwner.get().lifecycle.addObserver(
             object : DefaultLifecycleObserver {
+                private val ephemeralCleanupScope = kotlinx.coroutines.CoroutineScope(
+                    kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO,
+                )
+                private var ephemeralCleanupJob: kotlinx.coroutines.Job? = null
+
                 override fun onStart(owner: LifecycleOwner) {
+                    ephemeralCleanupJob?.cancel()
+                    ephemeralCleanupJob = null
                     TtsAppVisibility.setForeground(true)
                 }
 
                 override fun onStop(owner: LifecycleOwner) {
                     TtsAppVisibility.setForeground(false)
+                    ephemeralCleanupJob?.cancel()
+                    ephemeralCleanupJob = ephemeralCleanupScope.launch {
+                        kotlinx.coroutines.delay(
+                            dev.mirutime.app.core.AppCacheConfig.EPHEMERAL_CACHE_CLEAR_DELAY_MS,
+                        )
+                        clearImageCaches()
+                        // Do not delete video_playback_cache while SimpleCache is open;
+                        // RecoverySweeper clears it on cold start.
+                        listOf(
+                            "manga_pages",
+                            "pdf_pages",
+                            "local_saf",
+                        ).forEach { dirName ->
+                            java.io.File(cacheDir, dirName).deleteRecursively()
+                        }
+                    }
                 }
             },
         )
