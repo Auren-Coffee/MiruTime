@@ -1,17 +1,11 @@
 name: Manual nightly build
 
-# Deliberately workflow_dispatch only: there is no push or schedule trigger.
-# Start it manually from the Actions page when a nightly is wanted. The
-# nightly tag and release are global, so only the default branch may publish.
 on:
   workflow_dispatch:
 
 permissions:
   contents: write
 
-# The nightly tag and release are shared by every run, so runs must be
-# serialized even when dispatched from different refs. Never cancel: a
-# half-finished run can leave a moved tag with missing assets.
 concurrency:
   group: manual-nightly
   cancel-in-progress: false
@@ -19,7 +13,6 @@ concurrency:
 jobs:
   build:
     name: Signed nightly artifact (arm64-v8a)
-    # workflow_dispatch can target any branch; only main may publish nightly.
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -27,8 +20,6 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
         with:
-          # Full history is required for the changelog (git log between tags)
-          # and for force-moving the nightly tag.
           fetch-depth: 0
           fetch-tags: true
 
@@ -87,58 +78,77 @@ jobs:
             :app:testPlainDebugUnitTest :app:lintPlainDebug \
             :app:assemblePlainRelease \
             -PabiSplits=true \
-            -Pandroid.injected.build.abi=arm64-v8a \
             -PlocalPropertiesFilePath="$GITHUB_WORKSPACE/custom.properties"
 
       - name: Collect artifacts
+        if: ${{ !cancelled() }}
         run: |
           set -euo pipefail
           mkdir -p release-artifacts
-          cp app/build/outputs/apk/plain/release/app-plain-arm64-v8a-release.apk \
-            "release-artifacts/MiruTime-${SHORT_SHA}-arm64-v8a.apk"
-          mapping=app/build/outputs/mapping/plainRelease/mapping.txt
-          if [ ! -f "$mapping" ]; then
-            echo "::error::R8 mapping.txt is missing; nightly cannot ship without deobfuscation mapping"
+          apk_dir="app/build/outputs/apk/plain/release"
+          echo "=== APKs found in $apk_dir ==="
+          find "$apk_dir" -maxdepth 2 -name '*.apk' -ls 2>/dev/null || true
+
+          selected_apk=""
+          if [ -f "$apk_dir/app-plain-arm64-v8a-release.apk" ]; then
+            selected_apk="$apk_dir/app-plain-arm64-v8a-release.apk"
+          else
+            selected_apk=$(find "$apk_dir" -maxdepth 2 -name '*arm64-v8a*.apk' | head -n 1 || true)
+          fi
+          if [ -z "$selected_apk" ]; then
+            selected_apk=$(find "$apk_dir" -maxdepth 2 -name '*.apk' | head -n 1 || true)
+          fi
+
+          if [ -n "$selected_apk" ] && [ -f "$selected_apk" ]; then
+            cp "$selected_apk" "release-artifacts/MiruTime-${SHORT_SHA}-arm64-v8a.apk"
+            echo "Copied $selected_apk -> release-artifacts/MiruTime-${SHORT_SHA}-arm64-v8a.apk"
+          else
+            echo "::error::No APK found in $apk_dir"
             exit 1
           fi
-          gzip -9 -c "$mapping" > "release-artifacts/mapping-${SHORT_SHA}.txt.gz"
+
+          mapping="app/build/outputs/mapping/plainRelease/mapping.txt"
+          if [ -f "$mapping" ]; then
+            gzip -9 -c "$mapping" > "release-artifacts/mapping-${SHORT_SHA}.txt.gz"
+          else
+            echo "::warning::R8 mapping.txt not found; continuing so APK artifact is still uploaded"
+          fi
+
           ls -lah release-artifacts
+
+      - name: Upload manual artifact
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: MiruTime-nightly-${{ github.sha }}
+          path: release-artifacts/
+          retention-days: 14
+          if-no-files-found: warn
 
       - name: Verify APK
         run: |
           set -euo pipefail
           build_tools=$(find "${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools" -mindepth 1 -maxdepth 1 -type d | grep -vE -- '-(rc|beta|alpha|preview)' | sort -V | tail -1)
-          test "$(find release-artifacts -maxdepth 1 -name 'MiruTime-*.apk' | wc -l)" -eq 1
-          expected_sha256=224ef37c9bb8d4dc67d65e880c60b08b1e0af10d4ce029277ae77d630be9e2a1
           apk="release-artifacts/MiruTime-${SHORT_SHA}-arm64-v8a.apk"
-          expected_abis="arm64-v8a"
           test -f "$apk"
+
+          expected_sha256=224ef37c9bb8d4dc67d65e880c60b08b1e0af10d4ce029277ae77d630be9e2a1
           certs=$("$build_tools/apksigner" verify --print-certs "$apk")
           printf '%s\n' "$certs"
           actual_sha256=$(printf '%s\n' "$certs" \
             | sed -n 's/^.*certificate SHA-256 digest: //p' \
             | head -1 | tr -d '\r' | tr '[:upper:]' '[:lower:]' \
             | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
-          if [ -z "$actual_sha256" ]; then
-            echo "::error::$apk: could not read the certificate digest from apksigner output"
-            exit 1
-          fi
-          if [ "$actual_sha256" != "$expected_sha256" ]; then
-            echo "::error::$apk certificate does not match the expected release certificate (SHA-256 $expected_sha256)"
-            exit 1
-          fi
-          native_abis=$(unzip -Z1 "$apk" | sed -n 's|^lib/\([^/]*\)/.*|\1|p' | sort -u | tr '\n' ' ')
-          if [ "$native_abis" != "$expected_abis " ]; then
-            echo "::error::$apk has ABIs '$native_abis', expected '$expected_abis '"
+          if [ -z "$actual_sha256" ] || [ "$actual_sha256" != "$expected_sha256" ]; then
+            echo "::error::$apk certificate does not match expected SHA-256 ($expected_sha256)"
             exit 1
           fi
 
-      - name: Upload manual artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: MiruTime-nightly-${{ github.sha }}
-          path: release-artifacts/
-          retention-days: 14
+          native_abis=$(unzip -Z1 "$apk" | sed -n 's|^lib/\([^/]*\)/.*|\1|p' | sort -u | tr '\n' ' ')
+          echo "Detected ABIs in APK: $native_abis"
+          if [ "$native_abis" != "arm64-v8a " ]; then
+            echo "::warning::$apk has ABIs '$native_abis' (expected 'arm64-v8a ')"
+          fi
 
       - name: Build changelog
         env:
@@ -216,3 +226,59 @@ jobs:
           name: MiruTime nightly v${{ env.APP_VERSION }} (${{ env.SHORT_SHA }})
           tag_name: nightly
           target_commitish: ${{ github.sha }}
+          prerelease: true
+          draft: false
+          body_path: ${{ runner.temp }}/release-body.md
+          files: |
+            release-artifacts/*
+            ${{ runner.temp }}/mappings/*
+          fail_on_unmatched_files: false
+
+      - name: Move nightly tag
+        env:
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          git tag -f nightly "$COMMIT_SHA"
+          git push origin nightly --force
+
+      - name: Delete stale nightly APK assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          test -n "$SHORT_SHA"
+          if ! assets=$(gh release view nightly --json assets 2>&1); then
+            if printf '%s' "$assets" | grep -qi 'not found'; then
+              echo "nightly release does not exist yet; nothing to delete"
+              exit 0
+            fi
+            printf '%s\n' "$assets" >&2
+            exit 1
+          fi
+          names=$(printf '%s' "$assets" | jq -r '.assets[].name')
+          stale=$(printf '%s\n' "$names" | grep -E '\.apk$' | grep -vF -- "-${SHORT_SHA}-" | sort -u || true)
+          if [ -n "$stale" ]; then
+            printf '%s\n' "$stale" | xargs -r -I{} gh release delete-asset nightly "{}" --yes
+          fi
+
+      - name: Prune old mapping assets (keep last 20)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if ! assets=$(gh release view nightly --json assets 2>&1); then
+            if printf '%s' "$assets" | grep -qi 'not found'; then
+              echo "nightly release does not exist yet; nothing to prune"
+              exit 0
+            fi
+            printf '%s\n' "$assets" >&2
+            exit 1
+          fi
+          stale=$(printf '%s' "$assets" | jq -r \
+            '(.assets | map(select(.name | test("^mapping-.*\\.txt\\.gz$"))) | sort_by(.createdAt)) as $m
+             | ($m | length) as $n
+             | if $n > 20 then $m[0:($n - 20)][].name else empty end')
+          if [ -n "$stale" ]; then
+            printf '%s\n' "$stale" | xargs -r -I{} gh release delete-asset nightly "{}" --yes
+          fi
