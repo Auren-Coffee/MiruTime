@@ -18,11 +18,11 @@ concurrency:
 
 jobs:
   build:
-    name: Signed nightly artifact
+    name: Signed nightly artifact (arm64-v8a)
     # workflow_dispatch can target any branch; only main may publish nightly.
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 45
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -41,7 +41,7 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v6.3.0
         with:
-          cache-read-only: ${{ github.event_name == 'pull_request' }}
+          cache-read-only: false
           gradle-home-cache-cleanup: true
 
       - name: Set up signing
@@ -72,14 +72,11 @@ jobs:
           SHORT_SHA=$(git rev-parse --short HEAD)
           echo "APP_VERSION=$APP_VERSION" >> "$GITHUB_ENV"
           echo "SHORT_SHA=$SHORT_SHA" >> "$GITHUB_ENV"
-          # Maven version of the core artifact: unique per nightly build.
-          echo "CORE_VERSION=$APP_VERSION-$SHORT_SHA" >> "$GITHUB_ENV"
 
-      - name: Build
+      - name: Test, lint, and build arm64-v8a release APK
         run: |
           chmod +x gradlew
-          # Same full gate as CI (AGENTS §1) before the release build.
-          ./gradlew --no-daemon --build-cache --parallel \
+          ./gradlew --build-cache --parallel --configuration-cache \
             :core-reader-model:test \
             :ui-kit:testDebugUnitTest :ui-kit:lintDebug \
             :core-log:testDebugUnitTest :core-log:lintDebug \
@@ -89,18 +86,8 @@ jobs:
             :image-loader:testDebugUnitTest :image-loader:lintDebug \
             :app:testPlainDebugUnitTest :app:lintPlainDebug \
             :app:assemblePlainRelease \
-            :mirutime-core:publishToMavenLocal \
             -PabiSplits=true \
-            -Pgroup=com.github.HnDK0.MiruTime \
-            -Pversion="$CORE_VERSION" \
-            -PlocalPropertiesFilePath="$GITHUB_WORKSPACE/custom.properties"
-
-          # Manga is its own 4-ABI APK; build it without -PabiSplits so it stays
-          # one universal file (the flag is variant-global and would split it too).
-          ./gradlew --no-daemon --build-cache --parallel \
-            :app:assembleMangaRelease \
-            -Pgroup=com.github.HnDK0.MiruTime \
-            -Pversion="$CORE_VERSION" \
+            -Pandroid.injected.build.abi=arm64-v8a \
             -PlocalPropertiesFilePath="$GITHUB_WORKSPACE/custom.properties"
 
       - name: Collect artifacts
@@ -109,78 +96,42 @@ jobs:
           mkdir -p release-artifacts
           cp app/build/outputs/apk/plain/release/app-plain-arm64-v8a-release.apk \
             "release-artifacts/MiruTime-${SHORT_SHA}-arm64-v8a.apk"
-          cp app/build/outputs/apk/plain/release/app-plain-universal-release.apk \
-            "release-artifacts/MiruTime-${SHORT_SHA}-universal.apk"
-          cp app/build/outputs/apk/manga/release/app-manga-release.apk \
-            "release-artifacts/MiruTime-${SHORT_SHA}-experimental-manga-universal.apk"
           mapping=app/build/outputs/mapping/plainRelease/mapping.txt
           if [ ! -f "$mapping" ]; then
             echo "::error::R8 mapping.txt is missing; nightly cannot ship without deobfuscation mapping"
             exit 1
           fi
           gzip -9 -c "$mapping" > "release-artifacts/mapping-${SHORT_SHA}.txt.gz"
-          # The experimental manga build is minified too; ship its mapping alongside.
-          manga_mapping=app/build/outputs/mapping/mangaRelease/mapping.txt
-          if [ -f "$manga_mapping" ]; then
-            gzip -9 -c "$manga_mapping" > "release-artifacts/mapping-manga-${SHORT_SHA}.txt.gz"
-          else
-            echo "::warning::mangaRelease mapping.txt is missing; the experimental build's stack traces stay obfuscated"
-          fi
-
-          # Publishable core for the plugin tester: raw JAR/AAR plus a Maven
-          # repository layout so POMs and transitive dependencies are kept.
-          core_repo="$HOME/.m2/repository/com/github/HnDK0/MiruTime"
-          core_jvm="$core_repo/mirutime-core-jvm/$CORE_VERSION/mirutime-core-jvm-$CORE_VERSION.jar"
-          core_android="$core_repo/mirutime-core-android/$CORE_VERSION/mirutime-core-android-$CORE_VERSION.aar"
-          test -f "$core_jvm"
-          test -f "$core_android"
-          cp "$core_jvm" "release-artifacts/mirutime-core-jvm-${CORE_VERSION}.jar"
-          cp "$core_android" "release-artifacts/mirutime-core-android-${CORE_VERSION}.aar"
-          (cd "$HOME/.m2/repository" && \
-            zip -qr "$GITHUB_WORKSPACE/release-artifacts/mirutime-core-maven-${CORE_VERSION}.zip" \
-              "com/github/HnDK0/MiruTime")
           ls -lah release-artifacts
 
-      - name: Verify APKs
+      - name: Verify APK
         run: |
           set -euo pipefail
-          # Release build-tools only: an installed rc/preview sorts above the
-          # stable version and would otherwise be picked here.
           build_tools=$(find "${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools" -mindepth 1 -maxdepth 1 -type d | grep -vE -- '-(rc|beta|alpha|preview)' | sort -V | tail -1)
-          test "$(find release-artifacts -maxdepth 1 -name 'MiruTime-*.apk' | wc -l)" -eq 3
-          # Pinned release certificate behind SIGNING_KEY;
-          # do not rotate it silently: a re-signed app cannot update an
-          # installed one.
+          test "$(find release-artifacts -maxdepth 1 -name 'MiruTime-*.apk' | wc -l)" -eq 1
           expected_sha256=224ef37c9bb8d4dc67d65e880c60b08b1e0af10d4ce029277ae77d630be9e2a1
-          for spec in \
-            "MiruTime-${SHORT_SHA}-arm64-v8a.apk:arm64-v8a" \
-            "MiruTime-${SHORT_SHA}-universal.apk:arm64-v8a armeabi-v7a x86 x86_64" \
-            "MiruTime-${SHORT_SHA}-experimental-manga-universal.apk:arm64-v8a armeabi-v7a x86 x86_64"; do
-            apk="release-artifacts/${spec%%:*}"
-            expected_abis=${spec#*:}
-            test -f "$apk"
-            certs=$("$build_tools/apksigner" verify --print-certs "$apk")
-            printf '%s\n' "$certs"
-            # apksigner prints either "Signer #1 certificate SHA-256 digest: ..."
-            # or "V2 Signer: certificate SHA-256 digest: ..." depending on version.
-            actual_sha256=$(printf '%s\n' "$certs" \
-              | sed -n 's/^.*certificate SHA-256 digest: //p' \
-              | head -1 | tr -d '\r' | tr '[:upper:]' '[:lower:]' \
-              | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
-            if [ -z "$actual_sha256" ]; then
-              echo "::error::$apk: could not read the certificate digest from apksigner output"
-              exit 1
-            fi
-            if [ "$actual_sha256" != "$expected_sha256" ]; then
-              echo "::error::$apk certificate does not match the expected release certificate (SHA-256 $expected_sha256)"
-              exit 1
-            fi
-            native_abis=$(unzip -Z1 "$apk" | sed -n 's|^lib/\([^/]*\)/.*|\1|p' | sort -u | tr '\n' ' ')
-            if [ "$native_abis" != "$expected_abis " ]; then
-              echo "::error::$apk has ABIs '$native_abis', expected '$expected_abis '"
-              exit 1
-            fi
-          done
+          apk="release-artifacts/MiruTime-${SHORT_SHA}-arm64-v8a.apk"
+          expected_abis="arm64-v8a"
+          test -f "$apk"
+          certs=$("$build_tools/apksigner" verify --print-certs "$apk")
+          printf '%s\n' "$certs"
+          actual_sha256=$(printf '%s\n' "$certs" \
+            | sed -n 's/^.*certificate SHA-256 digest: //p' \
+            | head -1 | tr -d '\r' | tr '[:upper:]' '[:lower:]' \
+            | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+          if [ -z "$actual_sha256" ]; then
+            echo "::error::$apk: could not read the certificate digest from apksigner output"
+            exit 1
+          fi
+          if [ "$actual_sha256" != "$expected_sha256" ]; then
+            echo "::error::$apk certificate does not match the expected release certificate (SHA-256 $expected_sha256)"
+            exit 1
+          fi
+          native_abis=$(unzip -Z1 "$apk" | sed -n 's|^lib/\([^/]*\)/.*|\1|p' | sort -u | tr '\n' ' ')
+          if [ "$native_abis" != "$expected_abis " ]; then
+            echo "::error::$apk has ABIs '$native_abis', expected '$expected_abis '"
+            exit 1
+          fi
 
       - name: Upload manual artifact
         uses: actions/upload-artifact@v7
@@ -197,9 +148,6 @@ jobs:
           set -euo pipefail
           git fetch origin --tags --force
 
-          # Baseline = newest reachable stable tag (v*). Without one, diff
-          # against the previous nightly commit so the notes follow recent
-          # work instead of a fixed window.
           STABLE_TAG=$(git tag --sort=-v:refname --merged "$COMMIT_SHA" \
             | grep -E '^v[0-9]' | head -n1 || true)
           PREV_NIGHTLY=$(git rev-parse -q --verify 'nightly^{commit}' || true)
@@ -223,11 +171,7 @@ jobs:
             echo "⚠️ A Room migration may happen: back up the library before updating;"
             echo "rolling back to an older version may not work."
             echo ""
-            echo "- \`MiruTime-${SHORT_SHA}-arm64-v8a.apk\` — for modern 64-bit devices (most phones); this is the normal download."
-            echo "- \`MiruTime-${SHORT_SHA}-universal.apk\` — for x86_64 targets (Android emulators, Chromebooks, Windows Subsystem for Android) and 32-bit-only devices; it contains all four ABIs, so it is larger."
-            echo "- \`MiruTime-${SHORT_SHA}-experimental-manga-universal.apk\` — experimental build with on-device manga translation; all four ABIs (NCNN fast path on arm64, ONNX Runtime elsewhere)."
-            echo "- \`mirutime-core-maven-${CORE_VERSION}.zip\` — Maven repository with the core JVM JAR and Android AAR for the plugin tester (it fetches this automatically)."
-            echo "- \`mirutime-core-jvm-${CORE_VERSION}.jar\`, \`mirutime-core-android-${CORE_VERSION}.aar\` — raw core artifacts."
+            echo "- \`MiruTime-${SHORT_SHA}-arm64-v8a.apk\` — for modern 64-bit devices (arm64-v8a)."
             echo ""
             if [ -n "$BASE_REF" ]; then
               echo "## $BASE_LABEL"
@@ -247,15 +191,10 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          # The nightly release is recreated on every run so it stays at the
-          # top of the releases list (GitHub sorts releases by creation date).
-          # Old mappings must survive: crashes from earlier nightlies still
-          # need them for deobfuscation.
           mkdir -p "$RUNNER_TEMP/mappings"
           count=$(gh release view nightly --json assets \
             --jq '[.assets[].name | select(test("^mapping-.*\\.txt\\.gz$"))] | length' \
             2>/dev/null || echo 0)
-          # gh release download fails when the pattern matches nothing.
           if [ "${count:-0}" -gt 0 ]; then
             gh release download nightly --pattern 'mapping-*.txt.gz' \
               --dir "$RUNNER_TEMP/mappings" --clobber
@@ -267,8 +206,6 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          # Keep the tag: it is force-moved below and /releases/tag/nightly
-          # must stay a valid URL.
           if gh release view nightly >/dev/null 2>&1; then
             gh release delete nightly --yes --cleanup-tag=false
           fi
@@ -276,77 +213,6 @@ jobs:
       - name: Create nightly release
         uses: softprops/action-gh-release@v3
         with:
-          # Publish the assets first; the tag is moved in the next step only
-          # after this succeeds.
           name: MiruTime nightly v${{ env.APP_VERSION }} (${{ env.SHORT_SHA }})
           tag_name: nightly
           target_commitish: ${{ github.sha }}
-          prerelease: true
-          draft: false
-          body_path: ${{ runner.temp }}/release-body.md
-          files: |
-            release-artifacts/*
-            ${{ runner.temp }}/mappings/*
-          fail_on_unmatched_files: false
-
-      - name: Move nightly tag
-        env:
-          COMMIT_SHA: ${{ github.sha }}
-        run: |
-          set -euo pipefail
-          # Source archives and the release must point at the built commit.
-          git tag -f nightly "$COMMIT_SHA"
-          git push origin nightly --force
-
-      - name: Delete stale nightly APK assets
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          test -n "$SHORT_SHA"
-          test -n "$CORE_VERSION"
-          # Keep only the APK pair and core artifacts from this run; older
-          # mappings stay so crashes from previous nightlies can still be
-          # deobfuscated.
-          if ! assets=$(gh release view nightly --json assets 2>&1); then
-            if printf '%s' "$assets" | grep -qi 'not found'; then
-              echo "nightly release does not exist yet; nothing to delete"
-              exit 0
-            fi
-            printf '%s\n' "$assets" >&2
-            exit 1
-          fi
-          names=$(printf '%s' "$assets" | jq -r '.assets[].name')
-          stale=$(
-            {
-              printf '%s\n' "$names" | grep -E '\.apk$' | grep -vF -- "-${SHORT_SHA}-" || true
-              printf '%s\n' "$names" | grep -E '^mirutime-core-.*\.(jar|aar|zip)$' \
-                | grep -vF -- "-${CORE_VERSION}." || true
-            } | sort -u
-          )
-          if [ -n "$stale" ]; then
-            printf '%s\n' "$stale" | xargs -r -I{} gh release delete-asset nightly "{}" --yes
-          fi
-
-      - name: Prune old mapping assets (keep last 20)
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          # Keep the 20 most recent mapping-<sha>.txt.gz; older ones no longer
-          # need deobfuscation because their builds are long gone.
-          if ! assets=$(gh release view nightly --json assets 2>&1); then
-            if printf '%s' "$assets" | grep -qi 'not found'; then
-              echo "nightly release does not exist yet; nothing to prune"
-              exit 0
-            fi
-            printf '%s\n' "$assets" >&2
-            exit 1
-          fi
-          stale=$(printf '%s' "$assets" | jq -r \
-            '(.assets | map(select(.name | test("^mapping-.*\\.txt\\.gz$"))) | sort_by(.createdAt)) as $m
-             | ($m | length) as $n
-             | if $n > 20 then $m[0:($n - 20)][].name else empty end')
-          if [ -n "$stale" ]; then
-            printf '%s\n' "$stale" | xargs -r -I{} gh release delete-asset nightly "{}" --yes
-          fi
